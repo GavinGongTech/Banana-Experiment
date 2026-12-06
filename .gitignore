@@ -1,7 +1,9 @@
 .venv/
 __pycache__/
 .ipynb_checkpoints/
-results/
+results/**
+!results/**/
+!results/**/*.png
 *.pt
 sweep.log
 .DS_Store
