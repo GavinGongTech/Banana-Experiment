@@ -4,6 +4,8 @@ __pycache__/
 results/**
 !results/**/
 !results/**/*.png
+!results/**/*.json
+!results/*.csv
 *.pt
 sweep.log
 .DS_Store
