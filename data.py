@@ -70,7 +70,7 @@ _CDF = _CDF / _CDF[-1]
 
 def angle_icdf(u):
     """Inverse CDF of the angle: u in [0, 1] -> t in [-pi, pi] (linear interpolation on the grid)."""
-    u64 = u.detach().to(torch.float64).cpu().clamp(0.0, 1.0)
+    u64 = u.detach().cpu().to(torch.float64).clamp(0.0, 1.0)     # CPU first: MPS has no float64
     i = torch.searchsorted(_CDF, u64).clamp(1, len(_CDF) - 1)
     c0, c1 = _CDF[i - 1], _CDF[i]
     t = _GRID[i - 1] + (u64 - c0) / (c1 - c0).clamp_min(1e-300) * (_GRID[i] - _GRID[i - 1])
@@ -94,6 +94,24 @@ def to_angle(x):
     """Angle of points x (n, 2), in (-pi, pi]."""
     return torch.atan2(x[:, 1], x[:, 0])
 
+
+
+def manifold_error(x):
+    """Average distance of points x (n, 2) from the unit circle. Exactly 0 for true data."""
+    return (x.norm(dim=1) - 1).abs().mean().item()
+
+
+def circular_w1(a, b, n_grid=4096):
+    """1-Wasserstein distance between two sets of angles a, b (radians) on the circle.
+
+    Uses the circle formula  W1 = min_alpha  integral |F_a - F_b - alpha| d(theta),
+    where F_a, F_b are the empirical CDFs; the minimizing alpha is the median of F_a - F_b.
+    Unlike plain 1D W1 on [-pi, pi], this treats angles near +pi and -pi as close.
+    """
+    grid = torch.linspace(-math.pi, math.pi, n_grid + 1, dtype=torch.float64)[:-1]
+    cdf = lambda t: torch.searchsorted(t.detach().cpu().double().sort()[0], grid, right=True) / len(t)
+    d = cdf(a) - cdf(b)
+    return (2 * math.pi * (d - d.median()).abs().mean()).item()
 
 SAMPLERS = {"banana": sample_banana, "circle": sample_circle}
 

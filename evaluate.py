@@ -3,6 +3,9 @@
 Summary + curves for all runs:   python evaluate.py
 Map diagnostics for one run:     python evaluate.py --diagnose results/<run_name>
 Compare diagnosed runs:          python evaluate.py --compare "results/*_k2_*"
+
+Works for both targets: banana outputs are exactly as before; circle runs get their own
+summary table (summary_grouped_circle.csv), curve figures (circle_curves_*.png) and diagnostics.
 """
 import argparse, glob, json, math
 from pathlib import Path
@@ -12,7 +15,8 @@ import pandas as pd
 import torch
 from torch.func import jacrev, vmap
 
-from data import sample_banana, T_star_inverse
+from data import (SAMPLERS, T_star_inverse, angle_density, circle_map,
+                  circular_w1, manifold_error, to_angle)
 from losses import pairwise_dist
 from model import make_T
 
@@ -30,10 +34,16 @@ def load_run(path):
     return cfg, pd.read_csv(path / "metrics.csv"), torch.load(path / "samples.pt")
 
 
+def target_of(cfg):
+    """Target of a run; runs from before the --target option are banana runs."""
+    return cfg.get("target", "banana")
+
+
 def eval_data(cfg):
-    """Rebuild the exact train/test sets from train.py (same fixed seeds)."""
-    train = sample_banana(cfg["n_train"], torch.Generator().manual_seed(1000))
-    test = sample_banana(cfg["n_eval"], torch.Generator().manual_seed(2000))
+    """Rebuild the exact train/test sets from train.py (same fixed seeds, same target)."""
+    sample = SAMPLERS[target_of(cfg)]
+    train = sample(cfg["n_train"], torch.Generator().manual_seed(1000))
+    test = sample(cfg["n_eval"], torch.Generator().manual_seed(2000))
     return train[: cfg["n_eval"]], test
 
 
@@ -66,24 +76,39 @@ def summarize(results_dir="results"):
         cfg, m, s = load_run(path)
         train, test = eval_data(cfg)
         y, bw = s["y_eval"], median_bandwidth(test)
-        rows.append({
+        row = {
+            "target": target_of(cfg),
             **{k: cfg.get(k) for k in KEYS}, "seed": cfg["seed"], "run": path.name,
             "ed_ratio_last3": m["ed_test_over_floor"].tail(3).mean(),   # smooths one-off spikes
             "train_test_gap": (m["ed_test"] - m["ed_train"]).iloc[-1],
             "mmd_ratio": mmd_gaussian(y, test, bw) / mmd_gaussian(train, test, bw),
             "sw2_ratio": sliced_w2(y, test) / sliced_w2(train, test),
-        })
+        }
+        if row["target"] == "circle":
+            row["manifold_err_last3"] = m["manifold_err"].tail(3).mean()
+            row["angle_ratio_last3"] = m["angle_w1_over_floor"].tail(3).mean()
+        rows.append(row)
     df = pd.DataFrame(rows)
     df.to_csv(Path(results_dir) / "summary_runs.csv", index=False)
 
-    metrics = ["ed_ratio_last3", "mmd_ratio", "sw2_ratio", "train_test_gap"]
-    keys = [k for k in KEYS if k in df.columns]
-    grouped = df.groupby(keys, dropna=False)[metrics].agg(["mean", "std"])
-    grouped[("n_seeds", "")] = df.groupby(keys, dropna=False).size()
-    grouped.to_csv(Path(results_dir) / "summary_grouped.csv")
-    with pd.option_context("display.width", 200, "display.max_columns", 30):
-        print(grouped.round(3))
-    return df, grouped
+    out = {}
+    for target, suffix, metrics in [
+        ("banana", "", ["ed_ratio_last3", "mmd_ratio", "sw2_ratio", "train_test_gap"]),
+        ("circle", "_circle", ["manifold_err_last3", "angle_ratio_last3", "ed_ratio_last3",
+                               "mmd_ratio", "sw2_ratio", "train_test_gap"]),
+    ]:
+        sub = df[df["target"] == target]
+        if sub.empty:
+            continue
+        keys = [k for k in KEYS if k in sub.columns]
+        grouped = sub.groupby(keys, dropna=False)[metrics].agg(["mean", "std"])
+        grouped[("n_seeds", "")] = sub.groupby(keys, dropna=False).size()
+        grouped.to_csv(Path(results_dir) / f"summary_grouped{suffix}.csv")
+        print(f"\n===== {target} =====")
+        with pd.option_context("display.width", 250, "display.max_columns", 40):
+            print(grouped.round(3))
+        out[target] = grouped
+    return df, out
 
 
 BOARD_SETTINGS = {(2.0, 1.0), (1.0, 0.5)}      # the two (p, q) settings from the board
@@ -103,22 +128,54 @@ def _curves_figure(groups, title, out_path):
     print(f"saved {out_path}")
 
 
+def _circle_curves_figure(groups, title, out_path):
+    """Three panels: ED / floor, manifold error, angular W1 / floor (all vs step)."""
+    fig, axes = plt.subplots(1, 3, figsize=(17, 5))
+    cols = [("ed_test_over_floor", "ED test / floor", 1.0),
+            ("manifold_err", "manifold error (mean | |y| - 1 |)", None),
+            ("angle_w1_over_floor", "angular W1 / floor", 1.0)]
+    styles = ["-", "--", ":", "-."]
+    for i, (label, ms) in enumerate(sorted(groups.items())):
+        df = pd.concat(ms)
+        for ax, (col, _, _) in zip(axes, cols):
+            mean = df.groupby("step")[col].mean()
+            ax.plot(mean.index, mean.values, ls=styles[(i // 10) % 4],
+                    label=f"{label} ({len(ms)} seeds)")
+    for ax, (_, ylabel, floor) in zip(axes, cols):
+        if floor is not None:
+            ax.axhline(floor, color="k", ls="--", lw=1, label="noise floor")
+        ax.set_yscale("log"); ax.set_xlabel("step"); ax.set_ylabel(ylabel)
+    axes[0].legend(fontsize=5)
+    fig.suptitle(title); fig.tight_layout()
+    fig.savefig(out_path, dpi=150); plt.close(fig)
+    print(f"saved {out_path}")
+
+
 def plot_curves(results_dir="results"):
-    """ED test / floor vs step, averaged over seeds; one figure for all runs, plus
-    separate figures for the main grid (board losses, c = 1/2) and everything else."""
-    groups = {"all": {}, "main": {}, "other": {}}
+    """Metric vs step, averaged over seeds. Banana: curves.png, curves_main.png,
+    curves_controls.png (as before). Circle: circle_curves_main.png, circle_curves_controls.png."""
+    groups = {t: {"all": {}, "main": {}, "other": {}} for t in ["banana", "circle"]}
     for path in run_dirs(results_dir):
         cfg = json.loads((path / "config.json").read_text())
         label = path.name.rsplit("_seed", 1)[0]
         is_main = cfg["c"] == 0.5 and (cfg["p"], cfg["q"]) in BOARD_SETTINGS
         for key in ["all", "main" if is_main else "other"]:
-            groups[key].setdefault(label, []).append(pd.read_csv(path / "metrics.csv"))
+            groups[target_of(cfg)][key].setdefault(label, []).append(pd.read_csv(path / "metrics.csv"))
     out = Path(results_dir)
-    _curves_figure(groups["all"], "all runs", out / "curves.png")
-    if groups["main"]:
-        _curves_figure(groups["main"], "main grid: board losses, c = 1/2", out / "curves_main.png")
-    if groups["other"]:
-        _curves_figure(groups["other"], "controls and other settings", out / "curves_controls.png")
+    g = groups["banana"]
+    if g["all"]:
+        _curves_figure(g["all"], "all runs", out / "curves.png")
+    if g["main"]:
+        _curves_figure(g["main"], "main grid: board losses, c = 1/2", out / "curves_main.png")
+    if g["other"]:
+        _curves_figure(g["other"], "controls and other settings", out / "curves_controls.png")
+    g = groups["circle"]
+    if g["main"]:
+        _circle_curves_figure(g["main"], "circle, main grid: board losses, c = 1/2",
+                              out / "circle_curves_main.png")
+    if g["other"]:
+        _circle_curves_figure(g["other"], "circle, controls and other settings",
+                              out / "circle_curves_controls.png")
 
 
 # ---------- map diagnostics for one run ----------
@@ -163,6 +220,8 @@ def latent_lines(k, n_lines=13, n_pts=200, L=3.0):
 def diagnose(run_path):
     path = Path(run_path)
     cfg, _, s = load_run(path)
+    if target_of(cfg) == "circle":
+        return diagnose_circle(path, cfg, s)
     k = cfg["k"]
     T = make_T(k, cfg["width"], cfg["activation"])
     T.load_state_dict(torch.load(path / "model.pt", map_location="cpu"))
@@ -220,6 +279,76 @@ def diagnose(run_path):
     print(f"saved {path / 'diagnostics.png'}")
 
 
+def diagnose_circle(path, cfg, s):
+    """Diagnostics for a circle run: on the circle? right angles? how does the map behave?"""
+    k = cfg["k"]
+    T = make_T(k, cfg["width"], cfg["activation"])
+    T.load_state_dict(torch.load(path / "model.pt", map_location="cpu"))
+    train, test = eval_data(cfg)
+    z = s["z_eval"]
+    with torch.no_grad():
+        y = T(z)
+    J = vmap(jacrev(T))(z).detach()                       # (n, 2, k)
+    r_hat = y / y.norm(dim=1, keepdim=True)                # unit vector pointing away from origin
+    radial = torch.einsum("ni,nik->nk", r_hat, J)         # how fast each input moves the radius
+    test_angles = to_angle(test)
+    out = {
+        "manifold_err": manifold_error(y),
+        "angle_w1": circular_w1(to_angle(y), test_angles),
+        "angle_w1_floor": circular_w1(to_angle(train), test_angles),
+        "latent_usage": J.norm(dim=1).mean(0).tolist(),
+        # share of the map's local stretching that points OFF the circle (0 for an exact map)
+        "radial_share": (radial.norm(dim=1) / J.flatten(1).norm(dim=1).clamp_min(1e-12)).mean().item(),
+    }
+    out["angle_w1_over_floor"] = out["angle_w1"] / out["angle_w1_floor"]
+    if k >= 2:
+        sv = torch.linalg.svdvals(J)                       # (n, 2): sigma1 >= sigma2
+        # an exact map onto a curve has a rank-1 Jacobian, so sigma2 / sigma1 = 0
+        out["sigma_ratio"] = (sv[:, 1] / sv[:, 0].clamp_min(1e-12)).mean().item()
+
+    fig, axes = plt.subplots(1, 4, figsize=(21, 5))
+    # (a) generated points vs the circle
+    ax = axes[0]
+    ax.scatter(test[:, 0], test[:, 1], s=2, alpha=0.2, c="gray", label="true")
+    ax.scatter(y[:, 0], y[:, 1], s=2, alpha=0.3, c="tab:orange", label="T(z)")
+    th = torch.linspace(-math.pi, math.pi, 400)
+    ax.plot(torch.cos(th), torch.sin(th), "k", lw=0.8)
+    ax.set_xlim(-1.5, 1.5); ax.set_ylim(-1.5, 1.5); ax.set_aspect("equal")
+    ax.legend(markerscale=4); ax.set_title(f"samples (manifold err {out['manifold_err']:.4f})")
+    # (b) radius histogram: a spike at 1 means "on the circle"
+    ax = axes[1]
+    ax.hist(y.norm(dim=1).numpy(), bins=100, range=(0, 2))
+    ax.axvline(1.0, color="k", ls="--", lw=1)
+    ax.set_xlabel("|T(z)|"); ax.set_title("radius of generated points")
+    # (c) angle histogram vs the true angular density
+    ax = axes[2]
+    grid = torch.linspace(-math.pi, math.pi, 400)
+    ax.hist(to_angle(y).numpy(), bins=80, range=(-math.pi, math.pi), density=True, alpha=0.5,
+            label="T(z) angles")
+    ax.plot(grid, angle_density(grid.double()).numpy(), "k", lw=1.5, label="true density")
+    ax.set_xlabel("angle (rad)"); ax.legend()
+    ax.set_title(f"angles (W1 {out['angle_w1_over_floor']:.1f}x floor)")
+    # (d) k = 1: learned angle along the latent line vs the exact map; k >= 2: sigma2/sigma1
+    ax = axes[3]
+    if k == 1:
+        zl = torch.linspace(-3, 3, 400)[:, None]
+        with torch.no_grad():
+            ax.plot(zl[:, 0], to_angle(T(zl)), ".", ms=2, label="learned T")
+        ax.plot(zl[:, 0], to_angle(circle_map(zl)), "k", lw=1, label="exact circle_map")
+        ax.set_xlabel("z"); ax.set_ylabel("angle of output (rad)"); ax.legend()
+        ax.set_title("angle along the latent line")
+    else:
+        ax.hist((sv[:, 1] / sv[:, 0]).numpy(), bins=50, range=(0, 1))
+        ax.set_xlabel("sigma2 / sigma1 of the Jacobian")
+        ax.set_title(f"rank-1-ness (mean {out['sigma_ratio']:.3f}; 0 = maps onto a curve)")
+
+    fig.suptitle(path.name, fontsize=9); fig.tight_layout()
+    fig.savefig(path / "diagnostics.png", dpi=150); plt.close(fig)
+    (path / "diagnostics.json").write_text(json.dumps(out, indent=2))
+    print(json.dumps(out, indent=2))
+    print(f"saved {path / 'diagnostics.png'}")
+
+
 def compare(pattern):
     """Print the rotation-check numbers for every diagnosed run matching a glob."""
     for d in sorted(Path(p) for p in glob.glob(pattern)):
@@ -227,6 +356,13 @@ def compare(pattern):
         if not f.exists():
             continue
         r = json.loads(f.read_text())
+        if "radial_share" in r:                       # circle run
+            line = (f"{d.name}\n    manifold err {r['manifold_err']:.4f}  "
+                    f"angle W1 {r['angle_w1_over_floor']:.2f}x floor  radial share {r['radial_share']:.3f}")
+            if "sigma_ratio" in r:
+                line += f"  sigma2/sigma1 {r['sigma_ratio']:.3f}"
+            print(line)
+            continue
         if "linear_R2" not in r:                      # k = 1: rotation check not defined
             print(f"{d.name}\n    (k = 1: rotation check not applicable)")
             continue
