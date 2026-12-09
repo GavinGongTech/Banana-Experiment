@@ -8,4 +8,6 @@ results/**
 !results/*.csv
 *.pt
 sweep.log
+sweep_circle.log
+long_runs.log
 .DS_Store
